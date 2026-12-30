@@ -1,0 +1,1 @@
+{"name":"sea-grace-multiplayer-prototype","private":true,"scripts":{"start":"bun run server.ts"},"type":"module","version":"0.1.0"}

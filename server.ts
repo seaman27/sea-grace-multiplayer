@@ -1,10 +1,14 @@
-// Sea Grace çok oyunculu deneme sunucusu (prototype)
+// Sea Grace çok oyunculu deneme sunucusu (prototype) + admin paneli v1
 // Bağımlılıksız, tek dosya. Bun.serve + WebSocket.
-// DİKKAT: Deneme sürümüdür, kimlik doğrulama YOKTUR.
-// Gerçek sürümde hesaplar sunucuda doğrulanmalı, konum/hasar sunucuda hesaplanmalıdır.
+// DİKKAT: Deneme sürümüdür, oyuncu kimlik doğrulama YOKTUR.
+// Admin şifresi ADMIN_PASSWORD ortam değişkeninden okunur; tanımlı değilse
+// admin paneli kapalıdır. Yasaklar/susturmalar bellektedir, sunucu yeniden
+// başlayınca silinir. Gerçek sürümde hesaplar sunucuda doğrulanmalıdır.
 
 const PORT = Number(process.env.PORT ?? 3000);
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD ?? "";
 const startedAt = Date.now();
+const SESSION_MS = 8 * 60 * 60 * 1000; // admin oturumu: 8 saat
 
 type Player = {
   id: string;
@@ -14,12 +18,22 @@ type Player = {
   y: number;
   heading: number; // radyan
   hp: number;
+  joinedAt: number;
 };
 
 type ClientData = { player: Player | null };
 
 // ws -> oyuncu
 const clients = new Map<any, ClientData>();
+// İsim bazlı yasak ve susturma listeleri (bellekte)
+const bannedNames = new Set<string>(); // küçük harf isim
+const mutedNames = new Set<string>(); // küçük harf isim
+// Admin oturumları: token -> bitiş zamanı
+const adminSessions = new Map<string, number>();
+// Giriş denemeleri: IP -> zaman damgaları (hız sınırı)
+const loginAttempts = new Map<string, number[]>();
+
+const nameKey = (name: string) => name.trim().toLocaleLowerCase("tr-TR");
 
 function clamp(n: unknown, min: number, max: number, fallback: number): number {
   const v = typeof n === "number" && Number.isFinite(n) ? n : fallback;
@@ -63,12 +77,368 @@ function broadcastToMap(map: string, msg: unknown, exceptId?: string) {
   }
 }
 
+// Bağlı tüm oyunculara yayınla
+function broadcastAll(msg: unknown) {
+  for (const [ws, { player }] of clients) {
+    if (player) send(ws, msg);
+  }
+}
+
 function applyState(player: Player, msg: any) {
   player.x = clamp(msg.x, -100, 2000, player.x);
   player.y = clamp(msg.y, -100, 2000, player.y);
   player.heading = clamp(msg.heading, -Math.PI * 4, Math.PI * 4, player.heading);
   player.hp = clamp(msg.hp, 0, 1_000_000, player.hp);
 }
+
+// ---------- Admin yardımcıları ----------
+
+async function sha256(s: string): Promise<Uint8Array> {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  return new Uint8Array(buf);
+}
+
+// Zamanlama saldırılarına karşı sabit süreli şifre karşılaştırması
+async function passwordMatches(given: string): Promise<boolean> {
+  if (!ADMIN_PASSWORD) return false;
+  const [a, b] = await Promise.all([sha256(given), sha256(ADMIN_PASSWORD)]);
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+function clientIp(req: Request, server: any): string {
+  const fwd = req.headers.get("x-forwarded-for");
+  if (fwd) return fwd.split(",")[0].trim();
+  try {
+    return server.requestIP(req)?.address ?? "bilinmiyor";
+  } catch {
+    return "bilinmiyor";
+  }
+}
+
+// Dakikada en fazla 5 giriş denemesi (IP başına)
+function loginRateLimited(ip: string): boolean {
+  const now = Date.now();
+  const list = (loginAttempts.get(ip) ?? []).filter((t) => now - t < 60_000);
+  loginAttempts.set(ip, list);
+  return list.length >= 5;
+}
+
+function recordLoginAttempt(ip: string) {
+  const list = loginAttempts.get(ip) ?? [];
+  list.push(Date.now());
+  loginAttempts.set(ip, list);
+}
+
+function parseCookies(req: Request): Record<string, string> {
+  const out: Record<string, string> = {};
+  const raw = req.headers.get("cookie") ?? "";
+  for (const part of raw.split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+function adminToken(req: Request): string | null {
+  const token = parseCookies(req)["sg_admin"];
+  if (!token) return null;
+  const exp = adminSessions.get(token);
+  if (!exp || exp < Date.now()) {
+    adminSessions.delete(token);
+    return null;
+  }
+  return token;
+}
+
+function isAdmin(req: Request): boolean {
+  return Boolean(ADMIN_PASSWORD) && adminToken(req) !== null;
+}
+
+function sessionCookie(req: Request, token: string, maxAgeSec: number): string {
+  const proto = req.headers.get("x-forwarded-proto") ?? new URL(req.url).protocol.replace(":", "");
+  const secure = proto === "https" ? "; Secure" : "";
+  return `sg_admin=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/admin; Max-Age=${maxAgeSec}${secure}`;
+}
+
+// Aynı köken kontrolü (CSRF'e karşı ek önlem)
+function sameOrigin(req: Request): boolean {
+  const origin = req.headers.get("origin");
+  if (!origin) return true;
+  try {
+    return new URL(origin).host === new URL(req.url).host;
+  } catch {
+    return false;
+  }
+}
+
+function findClientById(id: string): { ws: any; player: Player } | null {
+  for (const [ws, { player }] of clients) {
+    if (player && player.id === id) return { ws, player };
+  }
+  return null;
+}
+
+function kickPlayer(id: string, reason: string): boolean {
+  const found = findClientById(id);
+  if (!found) return false;
+  send(found.ws, { type: "kicked", reason, text: reason });
+  try {
+    found.ws.close(4001, reason.slice(0, 100));
+  } catch {}
+  console.log(`[admin] atıldı: ${found.player.name}`);
+  return true;
+}
+
+function adminState() {
+  const now = Date.now();
+  const players = [];
+  for (const { player } of clients.values()) {
+    if (!player) continue;
+    players.push({
+      id: player.id,
+      name: player.name,
+      map: player.map,
+      hp: Math.round(player.hp),
+      connectedSeconds: Math.round((now - player.joinedAt) / 1000),
+      muted: mutedNames.has(nameKey(player.name)),
+    });
+  }
+  players.sort((a, b) => a.name.localeCompare(b.name, "tr"));
+  return {
+    ok: true,
+    players,
+    totalPlayers: players.length,
+    banned: [...bannedNames].sort(),
+    uptimeSeconds: Math.round((now - startedAt) / 1000),
+  };
+}
+
+const ADMIN_HTML = `<!doctype html>
+<html lang="tr"><head><meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Sea Grace — Admin</title>
+<style>
+  body{margin:0;font-family:system-ui,sans-serif;background:#06232e;color:#eaf6f8;font-size:14px}
+  main{max-width:760px;margin:0 auto;padding:18px 14px}
+  h1{font-size:18px;margin:0 0 4px} .alt{opacity:.75;font-size:12px;margin-bottom:14px}
+  .kutu{background:#0a3242;border:1px solid #17485c;border-radius:10px;padding:12px;margin-bottom:12px}
+  input,button{padding:7px 10px;border-radius:7px;border:1px solid #2b5a6b;background:#0e4256;color:inherit;font-size:14px}
+  button{cursor:pointer;background:#14708c;border-color:#14708c;font-weight:600}
+  button.sade{background:#0e4256;border-color:#2b5a6b;font-weight:400}
+  button.tehlike{background:#8c2b2b;border-color:#8c2b2b}
+  table{width:100%;border-collapse:collapse} th,td{text-align:left;padding:6px 4px;border-bottom:1px solid #17485c;font-size:13px}
+  .satir{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .satir input{flex:1;min-width:160px}
+  #bilgi{min-height:18px;font-size:13px;color:#9fd8e8}
+  .kucuk{font-size:12px;opacity:.75}
+</style></head><body><main>
+<h1>⚓ Sea Grace Admin</h1>
+<div class="alt" id="ozet">Yükleniyor…</div>
+<div id="bilgi"></div>
+<div class="kutu"><strong>Çevrimiçi oyuncular</strong>
+<table><thead><tr><th>İsim</th><th>Harita</th><th>HP</th><th>Süre</th><th></th></tr></thead>
+<tbody id="oyuncular"></tbody></table>
+<div class="kucuk" id="bos"></div></div>
+<div class="kutu"><strong>Duyuru gönder</strong>
+<div class="satir" style="margin-top:8px"><input id="duyuru" maxlength="200" placeholder="Tüm oyunculara duyuru…" />
+<button id="duyuruBtn">Gönder</button></div></div>
+<div class="kutu"><strong>Yasaklı isimler</strong>
+<div id="yasaklar" style="margin-top:8px"></div>
+<div class="kucuk">Yasaklar sunucu belleğindedir; sunucu yeniden başlayınca silinir.</div></div>
+<div class="satir"><button class="sade" id="yenile">Yenile</button>
+<button class="sade" id="cikis">Çıkış yap</button></div>
+<script>
+const bilgi=document.getElementById('bilgi');
+function sure(s){if(s<60)return s+' sn';const d=Math.floor(s/60);if(d<60)return d+' dk';return Math.floor(d/60)+' sa '+(d%60)+' dk';}
+async function api(yol, govde){
+  const r=await fetch(yol,{method:govde?'POST':'GET',headers:{'content-type':'application/json'},body:govde?JSON.stringify(govde):undefined});
+  if(r.status===401){location.reload();throw new Error('oturum bitti');}
+  return r.json();
+}
+function dugme(yazi,sinif,fn){const b=document.createElement('button');b.textContent=yazi;if(sinif)b.className=sinif;b.onclick=fn;return b;}
+async function yukle(){
+  try{
+    const d=await api('/admin/api/state');
+    document.getElementById('ozet').textContent='Çevrimiçi: '+d.totalPlayers+' oyuncu · Sunucu çalışma süresi: '+sure(d.uptimeSeconds);
+    const tb=document.getElementById('oyuncular');tb.innerHTML='';
+    document.getElementById('bos').textContent=d.players.length?'':'Şu an denizde kimse yok.';
+    for(const p of d.players){
+      const tr=document.createElement('tr');
+      for(const v of [p.name+(p.muted?' 🔇':''),p.map,p.hp,sure(p.connectedSeconds)]){
+        const td=document.createElement('td');td.textContent=v;tr.appendChild(td);
+      }
+      const td=document.createElement('td');td.className='satir';
+      td.append(
+        dugme(p.muted?'Susturmayı aç':'Sustur','sade',async()=>{await api('/admin/api/mute',{id:p.id,muted:!p.muted});bilgi.textContent=p.name+(p.muted?' artık konuşabilir.':' susturuldu.');yukle();}),
+        dugme('At','sade',async()=>{const sebep=prompt(p.name+' neden atılsın?','Kurallara uymadığın için denizden çıkarıldın.');if(sebep===null)return;await api('/admin/api/kick',{id:p.id,reason:sebep});bilgi.textContent=p.name+' atıldı.';yukle();}),
+        dugme('Yasakla','tehlike',async()=>{if(!confirm(p.name+' yasaklansın mı? Bu isimle tekrar giremez.'))return;await api('/admin/api/ban',{id:p.id});bilgi.textContent=p.name+' yasaklandı.';yukle();})
+      );
+      tr.appendChild(td);tb.appendChild(tr);
+    }
+    const y=document.getElementById('yasaklar');y.innerHTML='';
+    if(!d.banned.length)y.innerHTML='<span class="kucuk">Yasaklı isim yok.</span>';
+    for(const isim of d.banned){
+      const s=document.createElement('span');s.className='satir';s.style.marginBottom='6px';
+      const t=document.createElement('span');t.textContent=isim;
+      s.append(t,dugme('Yasağı kaldır','sade',async()=>{await api('/admin/api/unban',{name:isim});bilgi.textContent=isim+' yasağı kaldırıldı.';yukle();}));
+      y.appendChild(s);
+    }
+  }catch(e){/* oturum bittiyse sayfa yenilenir */}
+}
+document.getElementById('duyuruBtn').onclick=async()=>{
+  const kutu=document.getElementById('duyuru');const text=kutu.value.trim();if(!text)return;
+  await api('/admin/api/announce',{text});kutu.value='';bilgi.textContent='Duyuru gönderildi.';
+};
+document.getElementById('yenile').onclick=yukle;
+document.getElementById('cikis').onclick=async()=>{await api('/admin/logout',{});location.reload();};
+yukle();setInterval(yukle,5000);
+</script></main></body></html>`;
+
+function loginHtml(message = ""): string {
+  return `<!doctype html>
+<html lang="tr"><head><meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Sea Grace — Admin Girişi</title>
+<style>
+  body{margin:0;font-family:system-ui,sans-serif;background:#06232e;color:#eaf6f8}
+  main{max-width:340px;margin:12vh auto;padding:20px;background:#0a3242;border:1px solid #17485c;border-radius:12px}
+  h1{font-size:18px;margin:0 0 14px} input,button{width:100%;box-sizing:border-box;padding:9px 10px;border-radius:8px;border:1px solid #2b5a6b;background:#0e4256;color:inherit;font-size:14px;margin-bottom:10px}
+  button{cursor:pointer;background:#14708c;border-color:#14708c;font-weight:600}
+  .uyari{color:#ffb4a2;font-size:13px;min-height:18px}
+</style></head><body><main>
+<h1>⚓ Sea Grace Admin</h1>
+<div class="uyari" id="uyari">${message}</div>
+<input id="sifre" type="password" placeholder="Admin şifresi" autocomplete="current-password" />
+<button id="gir">Giriş yap</button>
+<script>
+async function gir(){
+  const r=await fetch('/admin/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:document.getElementById('sifre').value})});
+  if(r.ok){location.reload();return;}
+  const d=await r.json().catch(()=>({}));
+  document.getElementById('uyari').textContent=d.error||'Giriş başarısız.';
+}
+document.getElementById('gir').onclick=gir;
+document.getElementById('sifre').addEventListener('keydown',e=>{if(e.key==='Enter')gir();});
+</script></main></body></html>`;
+}
+
+const htmlHeaders = { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" };
+
+async function handleAdmin(req: Request, url: URL, server: any): Promise<Response> {
+  if (!ADMIN_PASSWORD) {
+    return new Response(
+      loginHtml("Admin paneli kapalı: sunucuda ADMIN_PASSWORD tanımlı değil."),
+      { status: 503, headers: htmlHeaders },
+    );
+  }
+
+  if (url.pathname === "/admin" && req.method === "GET") {
+    return new Response(isAdmin(req) ? ADMIN_HTML : loginHtml(), { headers: htmlHeaders });
+  }
+
+  if (url.pathname === "/admin/login" && req.method === "POST") {
+    if (!sameOrigin(req)) return Response.json({ error: "Geçersiz istek." }, { status: 403 });
+    const ip = clientIp(req, server);
+    if (loginRateLimited(ip)) {
+      return Response.json({ error: "Çok fazla deneme. Bir dakika bekleyip tekrar dene." }, { status: 429 });
+    }
+    recordLoginAttempt(ip);
+    let body: any = {};
+    try {
+      body = await req.json();
+    } catch {}
+    const given = typeof body.password === "string" ? body.password : "";
+    if (!(await passwordMatches(given))) {
+      return Response.json({ error: "Şifre yanlış." }, { status: 401 });
+    }
+    loginAttempts.delete(ip);
+    const token = crypto.randomUUID() + crypto.randomUUID();
+    adminSessions.set(token, Date.now() + SESSION_MS);
+    console.log("[admin] giriş yapıldı");
+    return Response.json(
+      { ok: true },
+      { headers: { "set-cookie": sessionCookie(req, token, SESSION_MS / 1000) } },
+    );
+  }
+
+  // Bundan sonrası giriş ister
+  if (!isAdmin(req)) return Response.json({ error: "Giriş gerekli." }, { status: 401 });
+  if (req.method === "POST" && !sameOrigin(req)) {
+    return Response.json({ error: "Geçersiz istek." }, { status: 403 });
+  }
+
+  if (url.pathname === "/admin/logout" && req.method === "POST") {
+    const token = adminToken(req);
+    if (token) adminSessions.delete(token);
+    return Response.json({ ok: true }, { headers: { "set-cookie": sessionCookie(req, "", 0) } });
+  }
+
+  if (url.pathname === "/admin/api/state" && req.method === "GET") {
+    return Response.json(adminState(), { headers: { "cache-control": "no-store" } });
+  }
+
+  let body: any = {};
+  if (req.method === "POST") {
+    try {
+      body = await req.json();
+    } catch {}
+  }
+
+  if (url.pathname === "/admin/api/kick" && req.method === "POST") {
+    const reason =
+      typeof body.reason === "string" && body.reason.trim()
+        ? body.reason.trim().slice(0, 200)
+        : "Denizden çıkarıldın.";
+    const ok = typeof body.id === "string" && kickPlayer(body.id, reason);
+    return Response.json({ ok }, { status: ok ? 200 : 404 });
+  }
+
+  if (url.pathname === "/admin/api/mute" && req.method === "POST") {
+    const found = typeof body.id === "string" ? findClientById(body.id) : null;
+    if (!found) return Response.json({ ok: false }, { status: 404 });
+    const muted = body.muted !== false;
+    if (muted) mutedNames.add(nameKey(found.player.name));
+    else mutedNames.delete(nameKey(found.player.name));
+    send(found.ws, {
+      type: "muted",
+      muted,
+      text: muted ? "Sohbette susturuldun." : "Susturman kaldırıldı, tekrar konuşabilirsin.",
+    });
+    console.log(`[admin] ${muted ? "susturuldu" : "susturması açıldı"}: ${found.player.name}`);
+    return Response.json({ ok: true, muted });
+  }
+
+  if (url.pathname === "/admin/api/ban" && req.method === "POST") {
+    const found = typeof body.id === "string" ? findClientById(body.id) : null;
+    const name = found ? found.player.name : cleanName(body.name);
+    bannedNames.add(nameKey(name));
+    if (found) kickPlayer(found.player.id, "Bu isim yasaklandı; denize bu isimle giremezsin.");
+    console.log(`[admin] yasaklandı: ${name}`);
+    return Response.json({ ok: true, banned: name });
+  }
+
+  if (url.pathname === "/admin/api/unban" && req.method === "POST") {
+    const name = typeof body.name === "string" ? body.name : "";
+    const removed = bannedNames.delete(nameKey(name));
+    if (removed) console.log(`[admin] yasağı kaldırıldı: ${name}`);
+    return Response.json({ ok: removed });
+  }
+
+  if (url.pathname === "/admin/api/announce" && req.method === "POST") {
+    const text = typeof body.text === "string" ? body.text.trim().slice(0, 200) : "";
+    if (!text) return Response.json({ ok: false, error: "Duyuru boş olamaz." }, { status: 400 });
+    broadcastAll({ type: "announcement", text, ts: Date.now() });
+    broadcastAll({ type: "chat", name: "⚓ Duyuru", text, ts: Date.now() });
+    console.log("[admin] duyuru gönderildi");
+    return Response.json({ ok: true });
+  }
+
+  return new Response("Bulunamadı", { status: 404 });
+}
+
+// ---------- Sunucu ----------
 
 const server = Bun.serve<ClientData>({
   port: PORT,
@@ -84,6 +454,10 @@ const server = Bun.serve<ClientData>({
         players,
         uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
       });
+    }
+
+    if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) {
+      return handleAdmin(req, url, server);
     }
 
     if (url.pathname === "/ws") {
@@ -122,14 +496,27 @@ const server = Bun.serve<ClientData>({
       const data = clients.get(ws) ?? ws.data;
 
       if (msg.type === "join") {
+        const name = cleanName(msg.name);
+        if (bannedNames.has(nameKey(name))) {
+          send(ws, {
+            type: "banned",
+            text: "Bu isim yasaklandı; denize bu isimle giremezsin.",
+          });
+          try {
+            ws.close(4003, "Bu isim yasaklandı");
+          } catch {}
+          console.log(`[ban] yasaklı isim girmeye çalıştı: ${name}`);
+          return;
+        }
         const player: Player = {
           id: crypto.randomUUID(),
-          name: cleanName(msg.name),
+          name,
           map: cleanMap(msg.map),
           x: clamp(msg.x, -100, 2000, 520),
           y: clamp(msg.y, -100, 2000, 360),
           heading: clamp(msg.heading, -Math.PI * 4, Math.PI * 4, 0),
           hp: clamp(msg.hp, 0, 1_000_000, 10000),
+          joinedAt: Date.now(),
         };
         data.player = player;
         clients.set(ws, data);
@@ -174,6 +561,10 @@ const server = Bun.serve<ClientData>({
       if (msg.type === "chat") {
         const text = typeof msg.text === "string" ? msg.text.trim().slice(0, 200) : "";
         if (!text) return;
+        if (mutedNames.has(nameKey(player.name))) {
+          send(ws, { type: "muted", muted: true, text: "Sohbette susturuldun; mesajın gönderilmedi." });
+          return;
+        }
         const out = { type: "chat", id: player.id, name: player.name, map: player.map, text, ts: Date.now() };
         broadcastToMap(player.map, out, player.id);
         send(ws, out); // gönderene de yankı (kendi mesajını görsün)
@@ -197,4 +588,4 @@ const server = Bun.serve<ClientData>({
   },
 });
 
-console.log(`Sea Grace çok oyunculu deneme sunucusu: http://localhost:${server.port}  (ws: /ws, sağlık: /health)`);
+console.log(`Sea Grace çok oyunculu deneme sunucusu: http://localhost:${server.port}  (ws: /ws, sağlık: /health, admin: /admin${ADMIN_PASSWORD ? "" : " [kapalı: ADMIN_PASSWORD yok]"})`);

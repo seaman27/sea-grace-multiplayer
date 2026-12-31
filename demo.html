@@ -20,7 +20,7 @@
 <body>
 <header>
   <strong>⚓ Sea Grace Deneme</strong>
-  <label>Sunucu <input id="sunucu" size="26" value="ws://localhost:3000/ws" /></label>
+  <label>Sunucu <input id="sunucu" size="26" value="" /></label>
   <label>İsim <input id="isim" size="12" value="Kaptan" maxlength="24" /></label>
   <label>Harita
     <select id="harita">
@@ -39,6 +39,13 @@
 </form>
 
 <script>
+// Sunucu kutusu: sayfa localhost'ta değilse aynı adresin wss halini otomatik yaz
+(function () {
+  const kutu = document.getElementById('sunucu');
+  const yerel = ['localhost', '127.0.0.1', ''].includes(location.hostname);
+  kutu.value = yerel ? 'ws://localhost:3000/ws' : 'wss://' + location.host + '/ws';
+})();
+
 const canvas = document.getElementById('deniz');
 const ctx = canvas.getContext('2d');
 const durum = document.getElementById('durum');
@@ -94,6 +101,17 @@ function baglan() {
       bilgi('👋 ' + (m.name || 'Bir oyuncu') + ' ayrıldı.');
     } else if (m.type === 'chat') {
       bilgi('💬 ' + m.name + ': ' + m.text);
+    } else if (m.type === 'announcement') {
+      bilgi('📣 Duyuru: ' + m.text);
+      durum.textContent = '📣 ' + m.text;
+    } else if (m.type === 'muted') {
+      bilgi((m.muted ? '🔇 ' : '🔊 ') + (m.text || ''));
+    } else if (m.type === 'kicked') {
+      bilgi('⛔ Denizden çıkarıldın: ' + (m.reason || m.text || ''));
+      durum.textContent = '⛔ Denizden çıkarıldın.';
+    } else if (m.type === 'banned') {
+      bilgi('⛔ ' + (m.text || 'Bu isim yasaklandı.'));
+      durum.textContent = '⛔ Bu isim yasaklandı.';
     }
   };
   ws.onclose = () => { durum.textContent = 'Bağlantı kapandı.'; };

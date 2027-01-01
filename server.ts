@@ -19,7 +19,24 @@ type Player = {
   heading: number; // radyan
   hp: number;
   joinedAt: number;
+  exp: number;
+  elp: number;
+  rankPoints: number;
+  rankName: string;
+  rankEmblem: string;
+  design: string;
+  eliteClass: number;
 };
+
+// Paylaşımlı oyun durumu (bellekte; sunucu yeniden başlayınca sıfırlanır)
+const chatHistory: any[] = []; // son genel sohbet mesajları
+const admiralCounters = new Map<string, number>(); // harita -> ortak NPC sayacı
+const ADMIRAL_TARGET = 50;
+type Feedback = { name: string; kind: string; text: string; ts: number };
+const feedbackBox: Feedback[] = []; // hata/öneri posta kutusu (sadece admin görür)
+type Score = { name: string; exp: number; elp: number; rankPoints: number; rankName: string; npcKills: number; updatedAt: number };
+const scores = new Map<string, Score>(); // isim -> sıralama kaydı
+const feedbackAttempts = new Map<string, number[]>();
 
 type ClientData = { player: Player | null };
 
@@ -50,8 +67,32 @@ function cleanMap(v: unknown): string {
   return /^[0-9]+\.[0-9]+$/.test(s) ? s : "1.1";
 }
 
+function cleanText(v: unknown, max: number): string {
+  return typeof v === "string" ? v.trim().slice(0, max) : "";
+}
+
 function publicPlayer(p: Player) {
-  return { id: p.id, name: p.name, map: p.map, x: p.x, y: p.y, heading: p.heading, hp: p.hp };
+  return {
+    id: p.id, name: p.name, map: p.map, x: p.x, y: p.y, heading: p.heading, hp: p.hp,
+    exp: p.exp, elp: p.elp, rankPoints: p.rankPoints, rankName: p.rankName,
+    rankEmblem: p.rankEmblem, design: p.design, eliteClass: p.eliteClass,
+  };
+}
+
+function applyProfile(player: Player, msg: any) {
+  if (msg.exp !== undefined) player.exp = clamp(msg.exp, 0, 1e12, player.exp);
+  if (msg.elp !== undefined) player.elp = clamp(msg.elp, 0, 1e12, player.elp);
+  if (msg.rankPoints !== undefined) player.rankPoints = clamp(msg.rankPoints, 0, 1e12, player.rankPoints);
+  if (msg.rankName !== undefined) player.rankName = cleanText(msg.rankName, 40);
+  if (msg.rankEmblem !== undefined) player.rankEmblem = cleanText(msg.rankEmblem, 8);
+  if (msg.design !== undefined) player.design = cleanText(msg.design, 40);
+  if (msg.eliteClass !== undefined) player.eliteClass = Math.round(clamp(msg.eliteClass, 0, 10, player.eliteClass));
+}
+
+function countersObject() {
+  const out: Record<string, number> = {};
+  for (const [map, count] of admiralCounters) out[map] = count;
+  return out;
 }
 
 function playersOnMap(map: string, exceptId?: string): Player[] {
@@ -208,6 +249,8 @@ function adminState() {
   players.sort((a, b) => a.name.localeCompare(b.name, "tr"));
   return {
     ok: true,
+    feedback: [...feedbackBox].reverse(),
+    admiralCounters: countersObject(),
     players,
     totalPlayers: players.length,
     banned: [...bannedNames].sort(),
@@ -241,6 +284,9 @@ const ADMIN_HTML = `<!doctype html>
 <table><thead><tr><th>İsim</th><th>Harita</th><th>HP</th><th>Süre</th><th></th></tr></thead>
 <tbody id="oyuncular"></tbody></table>
 <div class="kucuk" id="bos"></div></div>
+<div class="kutu"><strong>Posta kutusu (hata / öneri)</strong>
+<div id="posta" style="margin-top:8px"></div>
+<div class="kucuk">Postalar sunucu belleğindedir; sunucu yeniden başlayınca silinir.</div></div>
 <div class="kutu"><strong>Duyuru gönder</strong>
 <div class="satir" style="margin-top:8px"><input id="duyuru" maxlength="200" placeholder="Tüm oyunculara duyuru…" />
 <button id="duyuruBtn">Gönder</button></div></div>
@@ -276,6 +322,16 @@ async function yukle(){
         dugme('Yasakla','tehlike',async()=>{if(!confirm(p.name+' yasaklansın mı? Bu isimle tekrar giremez.'))return;await api('/admin/api/ban',{id:p.id});bilgi.textContent=p.name+' yasaklandı.';yukle();})
       );
       tr.appendChild(td);tb.appendChild(tr);
+    }
+    const posta=document.getElementById('posta');posta.innerHTML='';
+    if(!d.feedback||!d.feedback.length)posta.innerHTML='<span class="kucuk">Henüz posta yok.</span>';
+    for(const f of (d.feedback||[])){
+      const div=document.createElement('div');div.style.marginBottom='8px';
+      const bas=document.createElement('div');
+      bas.textContent=(f.kind==='oneri'?'💡 Öneri':'🐞 Hata')+' · '+f.name+' · '+new Date(f.ts).toLocaleString('tr-TR');
+      bas.style.fontWeight='600';bas.style.fontSize='13px';
+      const govde=document.createElement('div');govde.textContent=f.text;govde.style.fontSize='13px';
+      div.append(bas,govde);posta.appendChild(div);
     }
     const y=document.getElementById('yasaklar');y.innerHTML='';
     if(!d.banned.length)y.innerHTML='<span class="kucuk">Yasaklı isim yok.</span>';
@@ -460,6 +516,62 @@ const server = Bun.serve<ClientData>({
       return handleAdmin(req, url, server);
     }
 
+    if (url.pathname.startsWith("/api/")) {
+      const cors = {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, POST, OPTIONS",
+        "access-control-allow-headers": "content-type",
+      };
+      if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+
+      if (url.pathname === "/api/feedback" && req.method === "POST") {
+        const ip = clientIp(req, server);
+        const now = Date.now();
+        const list = (feedbackAttempts.get(ip) ?? []).filter((t) => now - t < 60_000);
+        if (list.length >= 10) return Response.json({ ok: false, error: "Çok fazla posta. Biraz bekle." }, { status: 429, headers: cors });
+        list.push(now);
+        feedbackAttempts.set(ip, list);
+        let body: any = {};
+        try { body = await req.json(); } catch {}
+        const text = cleanText(body.text, 1000);
+        if (!text) return Response.json({ ok: false, error: "Posta boş olamaz." }, { status: 400, headers: cors });
+        feedbackBox.push({
+          name: cleanName(body.name),
+          kind: body.kind === "oneri" ? "oneri" : "hata",
+          text,
+          ts: now,
+        });
+        if (feedbackBox.length > 200) feedbackBox.splice(0, feedbackBox.length - 200);
+        console.log("[posta] yeni geri bildirim alındı");
+        return Response.json({ ok: true }, { headers: cors });
+      }
+
+      if (url.pathname === "/api/score" && req.method === "POST") {
+        let body: any = {};
+        try { body = await req.json(); } catch {}
+        const name = cleanName(body.name);
+        scores.set(nameKey(name), {
+          name,
+          exp: clamp(body.exp, 0, 1e12, 0),
+          elp: clamp(body.elp, 0, 1e12, 0),
+          rankPoints: clamp(body.rankPoints, 0, 1e12, 0),
+          rankName: cleanText(body.rankName, 40),
+          npcKills: Math.round(clamp(body.npcKills, 0, 1e9, 0)),
+          updatedAt: Date.now(),
+        });
+        return Response.json({ ok: true }, { headers: cors });
+      }
+
+      if (url.pathname === "/api/leaderboard" && req.method === "GET") {
+        return Response.json(
+          { ok: true, players: [...scores.values()] },
+          { headers: { ...cors, "cache-control": "no-store" } },
+        );
+      }
+
+      return Response.json({ ok: false, error: "Bulunamadı" }, { status: 404, headers: cors });
+    }
+
     if (url.pathname === "/ws") {
       const ok = server.upgrade(req, { data: { player: null } });
       if (ok) return undefined;
@@ -517,7 +629,9 @@ const server = Bun.serve<ClientData>({
           heading: clamp(msg.heading, -Math.PI * 4, Math.PI * 4, 0),
           hp: clamp(msg.hp, 0, 1_000_000, 10000),
           joinedAt: Date.now(),
+          exp: 0, elp: 0, rankPoints: 0, rankName: "", rankEmblem: "", design: "", eliteClass: 0,
         };
+        applyProfile(player, msg);
         data.player = player;
         clients.set(ws, data);
 
@@ -527,6 +641,9 @@ const server = Bun.serve<ClientData>({
           id: player.id,
           player: publicPlayer(player),
           players: playersOnMap(player.map, player.id).map(publicPlayer),
+          chatHistory,
+          admiralCounters: countersObject(),
+          admiralTarget: ADMIRAL_TARGET,
         });
         // Diğerlerine: yeni oyuncu geldi
         broadcastToMap(player.map, { type: "player_joined", player: publicPlayer(player) }, player.id);
@@ -540,6 +657,7 @@ const server = Bun.serve<ClientData>({
       if (msg.type === "move") {
         const newMap = msg.map !== undefined ? cleanMap(msg.map) : player.map;
         applyState(player, msg);
+        applyProfile(player, msg);
 
         if (newMap !== player.map) {
           const oldMap = player.map;
@@ -550,6 +668,9 @@ const server = Bun.serve<ClientData>({
             id: player.id,
             player: publicPlayer(player),
             players: playersOnMap(player.map, player.id).map(publicPlayer),
+            chatHistory,
+            admiralCounters: countersObject(),
+            admiralTarget: ADMIRAL_TARGET,
           });
           broadcastToMap(player.map, { type: "player_joined", player: publicPlayer(player) }, player.id);
         } else {
@@ -566,8 +687,24 @@ const server = Bun.serve<ClientData>({
           return;
         }
         const out = { type: "chat", id: player.id, name: player.name, map: player.map, text, ts: Date.now() };
-        broadcastToMap(player.map, out, player.id);
-        send(ws, out); // gönderene de yankı (kendi mesajını görsün)
+        chatHistory.push(out);
+        if (chatHistory.length > 50) chatHistory.splice(0, chatHistory.length - 50);
+        broadcastAll(out); // genel sohbet: tüm haritalardaki herkes + gönderene yankı
+        return;
+      }
+
+      if (msg.type === "npc_kill") {
+        const map = cleanMap(msg.map ?? player.map);
+        const count = (admiralCounters.get(map) ?? 0) + 1;
+        if (count >= ADMIRAL_TARGET) {
+          admiralCounters.set(map, 0);
+          broadcastToMap(map, { type: "admiral_spawn", map, ts: Date.now() });
+          broadcastAll({ type: "admiral_counter", map, count: 0, target: ADMIRAL_TARGET });
+          console.log(`[amiral] harita=${map} amiral çıktı`);
+        } else {
+          admiralCounters.set(map, count);
+          broadcastAll({ type: "admiral_counter", map, count, target: ADMIRAL_TARGET });
+        }
         return;
       }
 

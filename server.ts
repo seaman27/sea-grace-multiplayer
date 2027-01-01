@@ -31,12 +31,53 @@ type Player = {
 // Paylaşımlı oyun durumu (bellekte; sunucu yeniden başlayınca sıfırlanır)
 const chatHistory: any[] = []; // son genel sohbet mesajları
 const admiralCounters = new Map<string, number>(); // harita -> ortak NPC sayacı
+type AdmiralState = { map: string; name: string; hp: number; maxHp: number; x: number; y: number; big: boolean; ts: number };
+const admiralStates = new Map<string, AdmiralState>(); // harita -> denizdeki amiral (ortak durum)
+function admiralStatesObject() {
+  const out: Record<string, AdmiralState> = {};
+  for (const [map, st] of admiralStates) out[map] = st;
+  return out;
+}
 const ADMIRAL_TARGET = 50;
 type Feedback = { name: string; kind: string; text: string; ts: number };
 const feedbackBox: Feedback[] = []; // hata/öneri posta kutusu (sadece admin görür)
 type Score = { name: string; exp: number; elp: number; rankPoints: number; rankName: string; npcKills: number; updatedAt: number };
 const scores = new Map<string, Score>(); // isim -> sıralama kaydı
 const feedbackAttempts = new Map<string, number[]>();
+
+// Rütbe: puan eşiği üst sınırı belirler; sıralamada seni geçen rütbeni alır,
+// sen bir alt rütbeye düşersin (göreli sistem). Az oyuncuda da çalışır:
+// tek oyuncu puanının karşılığı rütbeyi alır, aynı kademedeki ikinci oyuncu
+// bir alt rütbeye iner. Eşit puanda rütbe paylaşılır.
+const RANKS = [
+  ["Kara Çaylağı", 0], ["Miço", 50], ["Tayfa", 150], ["Denizci", 350],
+  ["Usta Denizci", 700], ["Lostromo", 1200], ["Reis", 2000], ["Kaptan", 3200],
+  ["Usta Kaptan", 5000], ["Komodor", 7500], ["Filo Kaptanı", 11000],
+  ["Komutan", 16000], ["Tuğamiral", 23000], ["Tümamiral", 33000],
+  ["Koramiral", 47000], ["Amiral", 66000], ["Büyük Amiral", 92000],
+  ["Denizler Beyi", 128000], ["Korsan Kralı", 178000], ["Yedi Denizin Hâkimi", 250000],
+] as const;
+function rankEmblem(index: number): string { return index >= 19 ? "☠" : "⚓"; }
+function baseRankIndex(points: number): number {
+  let idx = 0;
+  for (let i = 0; i < RANKS.length; i++) if (points >= RANKS[i][1]) idx = i;
+  return idx;
+}
+function leaderboardPlayers() {
+  const sorted = [...scores.values()].sort((a, b) =>
+    b.rankPoints - a.rankPoints || b.exp - a.exp || a.name.localeCompare(b.name, "tr"));
+  let prevPoints = -1, prevIndex = RANKS.length;
+  return sorted.map((p, i) => {
+    const base = baseRankIndex(p.rankPoints);
+    const index = p.rankPoints === prevPoints ? prevIndex : Math.max(0, Math.min(base, prevIndex - 1));
+    prevPoints = p.rankPoints; prevIndex = index;
+    return {
+      ...p, position: i + 1, rankIndex: index,
+      rankName: RANKS[index][0], rankEmblem: rankEmblem(index),
+      baseRankIndex: base, baseRankName: RANKS[base][0],
+    };
+  });
+}
 
 type ClientData = { player: Player | null };
 
@@ -550,21 +591,24 @@ const server = Bun.serve<ClientData>({
         let body: any = {};
         try { body = await req.json(); } catch {}
         const name = cleanName(body.name);
+        const exp = clamp(body.exp, 0, 1e12, 0);
+        const elp = clamp(body.elp, 0, 1e12, 0);
+        const npcKills = Math.round(clamp(body.npcKills, 0, 1e9, 0));
+        // Puan sunucuda aynı formülle hesaplanır: (EXP+ELP)/100 + kesim x 5
+        const rankPoints = Math.floor((exp + elp) / 100) + npcKills * 5;
         scores.set(nameKey(name), {
-          name,
-          exp: clamp(body.exp, 0, 1e12, 0),
-          elp: clamp(body.elp, 0, 1e12, 0),
-          rankPoints: clamp(body.rankPoints, 0, 1e12, 0),
-          rankName: cleanText(body.rankName, 40),
-          npcKills: Math.round(clamp(body.npcKills, 0, 1e9, 0)),
-          updatedAt: Date.now(),
+          name, exp, elp, rankPoints,
+          rankName: RANKS[baseRankIndex(rankPoints)][0],
+          npcKills, updatedAt: Date.now(),
         });
-        return Response.json({ ok: true }, { headers: cors });
+        const players = leaderboardPlayers();
+        const me = players.find((p) => nameKey(p.name) === nameKey(name)) ?? null;
+        return Response.json({ ok: true, player: me, players }, { headers: cors });
       }
 
       if (url.pathname === "/api/leaderboard" && req.method === "GET") {
         return Response.json(
-          { ok: true, players: [...scores.values()] },
+          { ok: true, players: leaderboardPlayers() },
           { headers: { ...cors, "cache-control": "no-store" } },
         );
       }
@@ -643,6 +687,7 @@ const server = Bun.serve<ClientData>({
           players: playersOnMap(player.map, player.id).map(publicPlayer),
           chatHistory,
           admiralCounters: countersObject(),
+          admiralStates: admiralStatesObject(),
           admiralTarget: ADMIRAL_TARGET,
         });
         // Diğerlerine: yeni oyuncu geldi
@@ -670,6 +715,7 @@ const server = Bun.serve<ClientData>({
             players: playersOnMap(player.map, player.id).map(publicPlayer),
             chatHistory,
             admiralCounters: countersObject(),
+            admiralStates: admiralStatesObject(),
             admiralTarget: ADMIRAL_TARGET,
           });
           broadcastToMap(player.map, { type: "player_joined", player: publicPlayer(player) }, player.id);
@@ -695,16 +741,57 @@ const server = Bun.serve<ClientData>({
 
       if (msg.type === "npc_kill") {
         const map = cleanMap(msg.map ?? player.map);
+        if (admiralStates.has(map)) return; // amiral denizdeyken sayaç ilerlemez
         const count = (admiralCounters.get(map) ?? 0) + 1;
         if (count >= ADMIRAL_TARGET) {
           admiralCounters.set(map, 0);
-          broadcastToMap(map, { type: "admiral_spawn", map, ts: Date.now() });
+          const st: AdmiralState = { map, name: "Amiral", hp: 1, maxHp: 1, x: 520, y: 360, big: false, ts: Date.now() };
+          admiralStates.set(map, st);
+          broadcastToMap(map, { type: "admiral_spawn", map, admiral: st, ts: Date.now() });
+          broadcastAll({ type: "admiral_state", map, admiral: st });
           broadcastAll({ type: "admiral_counter", map, count: 0, target: ADMIRAL_TARGET });
           console.log(`[amiral] harita=${map} amiral çıktı`);
         } else {
           admiralCounters.set(map, count);
           broadcastAll({ type: "admiral_counter", map, count, target: ADMIRAL_TARGET });
         }
+        return;
+      }
+
+      // Amiral can/konum senkronu: hasar veren istemci bildirir, herkes görür.
+      // Sonradan haritaya gelen oyuncu welcome.admiralStates ile aynı amirali görür.
+      if (msg.type === "admiral_hit") {
+        const map = cleanMap(msg.map ?? player.map);
+        const hp = clamp(msg.hp, 0, 1e12, 0);
+        const st: AdmiralState = {
+          map,
+          name: cleanText(msg.name, 40) || "Amiral",
+          hp,
+          maxHp: Math.max(hp, clamp(msg.maxHp, 1, 1e12, hp || 1)),
+          x: clamp(msg.x, -100, 2000, 520),
+          y: clamp(msg.y, -100, 2000, 360),
+          big: msg.big === true,
+          ts: Date.now(),
+        };
+        if (hp <= 0) {
+          admiralStates.delete(map);
+          admiralCounters.set(map, 0);
+          broadcastAll({ type: "admiral_state", map, admiral: null });
+          broadcastAll({ type: "admiral_counter", map, count: 0, target: ADMIRAL_TARGET });
+        } else {
+          admiralStates.set(map, st);
+          broadcastAll({ type: "admiral_state", map, admiral: st });
+        }
+        return;
+      }
+
+      if (msg.type === "admiral_dead") {
+        const map = cleanMap(msg.map ?? player.map);
+        admiralStates.delete(map);
+        admiralCounters.set(map, 0);
+        broadcastAll({ type: "admiral_state", map, admiral: null });
+        broadcastAll({ type: "admiral_counter", map, count: 0, target: ADMIRAL_TARGET });
+        console.log(`[amiral] harita=${map} amiral kesildi, sayaç sıfırlandı`);
         return;
       }
 
